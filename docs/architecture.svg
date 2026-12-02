@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 340" width="1120" height="340" role="img" aria-label="open-cite-rag Architecture">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0B1120"/>
+      <stop offset="100%" stop-color="#111C33"/>
+    </linearGradient>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38BDF8"/>
+    </marker>
+  </defs>
+  <style>
+    .title { font: 700 18px 'Segoe UI', system-ui, sans-serif; fill: #F8FAFC; }
+    .sub { font: 500 12px 'Segoe UI', system-ui, sans-serif; fill: #94A3B8; }
+    .box-t { font: 700 14px 'Segoe UI', system-ui, sans-serif; fill: #F1F5F9; }
+    .box-s { font: 500 11.5px 'Cascadia Code', Consolas, monospace; fill: #94A3B8; }
+    .chip { font: 600 11px 'Cascadia Code', Consolas, monospace; fill: #34D399; }
+  </style>
+  <rect width="1120" height="340" rx="14" fill="url(#bg)"/>
+  <text x="28" y="36" class="title">open-cite-rag — Hybrid RRF + Tool-Calling Agent + Mandatory Verbatim Citation Gate</text>
+  <text x="28" y="56" class="sub">Zero API keys required offline · Optional Gemini Free Tier · Deterministic claim &amp; number verification</text>
+
+  <rect x="28" y="88" width="185" height="126" rx="10" fill="#172133" stroke="#334155" stroke-width="1.5"/>
+  <text x="44" y="114" class="box-t">1. Corpus Index</text>
+  <text x="44" y="138" class="box-s">Markdown / TXT chunker</text>
+  <text x="44" y="156" class="box-s">SQLite FTS5 (BM25)</text>
+  <text x="44" y="174" class="box-s">384-d Dense Vectors</text>
+  <text x="44" y="198" class="chip">Stable doc#cN IDs</text>
+
+  <line x1="213" y1="151" x2="249" y2="151" stroke="#38BDF8" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <rect x="252" y="88" width="215" height="126" rx="10" fill="#172133" stroke="#38BDF8" stroke-width="1.6"/>
+  <text x="268" y="114" class="box-t">2. Agentic Tool Loop</text>
+  <text x="268" y="138" class="box-s">hybrid_search (RRF k=60)</text>
+  <text x="268" y="156" class="box-s">read_chunk_window(±1)</text>
+  <text x="268" y="174" class="box-s">calculate(AST safe math)</text>
+  <text x="268" y="198" class="chip">Observable Trace</text>
+
+  <line x1="467" y1="151" x2="503" y2="151" stroke="#38BDF8" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <rect x="506" y="88" width="185" height="126" rx="10" fill="#172133" stroke="#334155" stroke-width="1.5"/>
+  <text x="522" y="114" class="box-t">3. Synthesis</text>
+  <text x="522" y="138" class="box-s">Offline Extractive ($0)</text>
+  <text x="522" y="156" class="box-s">OR Gemini Free Tier</text>
+  <text x="522" y="174" class="box-s">Inline [doc#cN] tags</text>
+  <text x="522" y="198" class="chip">Abstain on Low Support</text>
+
+  <line x1="691" y1="151" x2="727" y2="151" stroke="#38BDF8" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <rect x="730" y="88" width="195" height="126" rx="10" fill="#172133" stroke="#34D399" stroke-width="1.8"/>
+  <text x="746" y="114" class="box-t">4. Citation Gate</text>
+  <text x="746" y="138" class="box-s">Valid chunk_id check</text>
+  <text x="746" y="156" class="box-s">Verbatim number match</text>
+  <text x="746" y="174" class="box-s">Lexical support check</text>
+  <text x="746" y="198" class="chip">Blocks Hallucinations</text>
+
+  <line x1="925" y1="151" x2="961" y2="151" stroke="#38BDF8" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <rect x="964" y="88" width="128" height="126" rx="10" fill="#172133" stroke="#F59E0B" stroke-width="1.5"/>
+  <text x="980" y="114" class="box-t">5. Surfaces</text>
+  <text x="980" y="138" class="box-s">Studio UI</text>
+  <text x="980" y="156" class="box-s">REST API</text>
+  <text x="980" y="174" class="box-s">CLI + Eval</text>
+  <text x="980" y="198" class="chip">CI Gate</text>
+
+  <rect x="28" y="244" width="1064" height="66" rx="10" fill="#0F172A" stroke="#243249"/>
+  <text x="48" y="271" class="box-t">Evaluation Metrics Measured by eval/run_eval.py</text>
+  <text x="48" y="295" class="box-s">Recall@3 · Recall@5 · MRR@5 · Fact Match · Citation Precision · Verified Faithfulness · Abstention Accuracy (6 Traps) · p50/p95 ms</text>
+</svg>

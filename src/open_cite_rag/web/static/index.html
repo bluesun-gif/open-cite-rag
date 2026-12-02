@@ -1,0 +1,324 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>open-cite-rag — Verbatim-Cited Agentic RAG Studio</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%232563eb'/><text x='5' y='22' font-family='monospace' font-weight='800' font-size='15' fill='%2306101f'>CR</text></svg>" />
+  <style>
+    :root {
+      --bg: #090e1a;
+      --surface: #111827;
+      --surface-2: #172133;
+      --border: #243249;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --green: #34d399;
+      --amber: #f59e0b;
+      --rose: #fb7185;
+      --radius: 12px;
+      --mono: "Cascadia Code", "Fira Code", ui-monospace, SFMono-Regular, Consolas, monospace;
+      --sans: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--text); font-family: var(--sans); line-height: 1.55; overflow-x: hidden; }
+    header { border-bottom: 1px solid var(--border); background: rgba(9, 14, 26, 0.92); backdrop-filter: blur(8px); position: sticky; top: 0; z-index: 20; }
+    .wrap { max-width: 1360px; margin: 0 auto; padding: 0 20px; }
+    .topbar { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 62px; flex-wrap: wrap; padding: 10px 0; }
+    .brand { display: flex; align-items: center; gap: 12px; font-weight: 700; font-size: 18px; letter-spacing: -0.02em; }
+    .brand-mark { width: 30px; height: 30px; border-radius: 8px; background: linear-gradient(135deg, #2563eb, #34d399); display: grid; place-items: center; font-family: var(--mono); font-size: 13px; color: #06101f; font-weight: 800; }
+    .pill { display: inline-flex; align-items: center; gap: 8px; font-size: 12px; font-family: var(--mono); color: #cbd5e1; background: var(--surface); border: 1px solid var(--border); padding: 6px 12px; border-radius: 999px; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); }
+    main { padding: 24px 0 56px; }
+    .grid { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 0.95fr); gap: 20px; align-items: start; }
+    .grid > * { min-width: 0; }
+    @media (max-width: 980px) { .grid { grid-template-columns: minmax(0, 1fr); } }
+    .card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 18px; margin-bottom: 18px; min-width: 0; max-width: 100%; }
+    .card h2 { margin: 0 0 14px; font-size: 15px; font-weight: 600; color: #e2e8f0; display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+    textarea, select, input[type="file"] { width: 100%; background: var(--surface-2); color: var(--text); border: 1px solid var(--border); border-radius: 9px; padding: 10px 12px; font-size: 13.5px; font-family: var(--sans); }
+    textarea { min-height: 76px; resize: vertical; }
+    .controls { display: flex; gap: 10px; margin-top: 12px; flex-wrap: wrap; align-items: center; }
+    .controls select { width: auto; min-width: 170px; }
+    .btn { padding: 10px 16px; border-radius: 9px; border: 1px solid transparent; font-weight: 600; font-size: 13px; cursor: pointer; }
+    .btn-primary { background: var(--accent); color: #06101f; }
+    .btn-secondary { background: var(--surface-2); color: var(--text); border-color: var(--border); }
+    .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+    .prompts { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
+    .chip { background: var(--surface-2); border: 1px solid var(--border); color: #cbd5e1; padding: 6px 10px; border-radius: 8px; font-size: 12px; cursor: pointer; text-align: left; }
+    .chip:hover { border-color: var(--accent); color: var(--accent); }
+    .answer-box { background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; padding: 16px; font-size: 15px; line-height: 1.65; min-height: 82px; }
+    .cite-tag { display: inline-block; padding: 1px 6px; margin: 0 2px; border-radius: 6px; background: rgba(56, 189, 248, 0.16); color: var(--accent); font-family: var(--mono); font-size: 12px; cursor: pointer; border: 1px solid rgba(56, 189, 248, 0.32); }
+    .cite-tag:hover { background: rgba(56, 189, 248, 0.30); }
+    .badge { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 11px; font-family: var(--mono); background: rgba(56, 189, 248, 0.14); color: var(--accent); }
+    .badge-green { background: rgba(52, 211, 153, 0.14); color: var(--green); }
+    .badge-amber { background: rgba(245, 158, 11, 0.15); color: var(--amber); }
+    .badge-rose { background: rgba(251, 113, 133, 0.15); color: var(--rose); }
+    .chunk-card { background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; margin-bottom: 10px; transition: border-color 0.15s ease; }
+    .chunk-card.highlight { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+    .chunk-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px; flex-wrap: wrap; }
+    .chunk-text { font-size: 13px; color: #cbd5e1; white-space: pre-wrap; }
+    .trace-item { display: grid; grid-template-columns: 32px minmax(0, 1fr) auto; gap: 10px; align-items: center; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2); margin-bottom: 8px; font-size: 12.5px; }
+    .step-num { width: 24px; height: 24px; border-radius: 6px; background: rgba(56, 189, 248, 0.15); color: var(--accent); font-family: var(--mono); font-weight: 700; display: grid; place-items: center; font-size: 12px; }
+    .mono { font-family: var(--mono); }
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    th, td { padding: 8px 9px; text-align: left; border-bottom: 1px solid var(--border); white-space: nowrap; }
+    th { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; }
+    .muted { color: var(--muted); font-size: 12.5px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="wrap topbar">
+      <div class="brand">
+        <span class="brand-mark">CR</span>
+        <span>open-cite-rag</span>
+        <span class="badge">Agentic RAG · Citation Gate</span>
+      </div>
+      <div class="pill">
+        <span class="dot"></span>
+        <span id="healthText">Loading index...</span>
+      </div>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <div class="grid">
+      <div>
+        <div class="card">
+          <h2>
+            <span>Ask the Corpus (Tool-Calling Agent)</span>
+            <span class="badge" id="engineBadge">offline_extractive</span>
+          </h2>
+          <textarea id="questionInput" placeholder="Ask any technical question across the indexed runbooks...">What header format and replay tolerance window are required for outgoing HMAC-SHA256 webhooks?</textarea>
+          <div class="controls">
+            <select id="modeSelect">
+              <option value="hybrid" selected>Hybrid RRF (BM25 + Dense)</option>
+              <option value="bm25">Keyword BM25 (FTS5)</option>
+              <option value="dense">Dense Vector Cosine</option>
+            </select>
+            <button class="btn btn-primary" id="btnAsk">Run Cited Agent</button>
+            <span class="muted mono" id="latencyText"></span>
+          </div>
+          <div class="prompts">
+            <button class="chip" data-q="What header format and replay tolerance window are required for outgoing HMAC-SHA256 webhooks?">Webhook HMAC spec</button>
+            <button class="chip" data-q="If the rate limit is 120 requests per minute per API key, what is the combined total for 4 nodes?">Multi-step tool + calculator</button>
+            <button class="chip" data-q="How does ByteTrack Stage 2 handle low-confidence detections during partial occlusions?">ByteTrack Stage 2</button>
+            <button class="chip" data-q="What is the corporate headquarters street address in Zurich for QuantumBanana Airlines?">Unanswerable abstention trap</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>
+            <span>Verified Answer</span>
+            <span class="badge badge-green" id="gateBadge">Waiting</span>
+          </h2>
+          <div class="answer-box" id="answerBox">
+            <span class="muted">Submit a question above to inspect the verified answer, clickable verbatim citations, and agent tool trace.</span>
+          </div>
+          <div id="claimsWrap" style="margin-top: 12px;"></div>
+        </div>
+
+        <div class="card">
+          <h2>
+            <span>Committed 40-Case Evaluation Benchmark</span>
+            <span class="badge" id="evalMeta">eval/run_eval.py</span>
+          </h2>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Mode</th>
+                  <th>Recall@3</th>
+                  <th>Recall@5</th>
+                  <th>MRR@5</th>
+                  <th>Fact Match</th>
+                  <th>Cite Prec</th>
+                  <th>Abstain</th>
+                  <th>p50</th>
+                </tr>
+              </thead>
+              <tbody id="evalBody">
+                <tr><td colspan="8" class="muted">Loading benchmark...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div>
+        <div class="card">
+          <h2>
+            <span>Agent Tool Call Trace</span>
+            <span class="badge" id="traceCount">0 steps</span>
+          </h2>
+          <div id="traceBox"><div class="muted">No tool calls recorded yet.</div></div>
+        </div>
+
+        <div class="card">
+          <h2>
+            <span>Verbatim Source Evidence</span>
+            <span class="badge badge-amber" id="citeCount">0 chunks</span>
+          </h2>
+          <div id="citationsBox"><div class="muted">Click any inline <code>[doc#cN]</code> badge to highlight its source chunk.</div></div>
+        </div>
+
+        <div class="card">
+          <h2>
+            <span>Indexed Corpus (<span id="docCount">0</span> docs)</span>
+          </h2>
+          <div id="docsList" style="margin-bottom: 12px;"></div>
+          <div style="padding-top: 12px; border-top: 1px solid var(--border);">
+            <div class="muted" style="margin-bottom: 6px;">Add a Markdown or Text document live:</div>
+            <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+              <input type="file" id="uploadFile" accept=".md,.txt" style="flex: 1; min-width: 180px;" />
+              <button class="btn btn-secondary" id="btnUpload">Index File</button>
+            </div>
+            <div class="muted" id="uploadMsg" style="margin-top: 6px;"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+
+    function esc(s) {
+      return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    }
+
+    function formatAnswerWithTags(text) {
+      return esc(text).replace(/\[([A-Za-z0-9_-]+#c\d+)\]/g, '<span class="cite-tag" data-cid="$1">[$1]</span>');
+    }
+
+    async function loadHealthAndDocs() {
+      const [hRes, dRes] = await Promise.all([fetch("/api/health"), fetch("/api/documents")]);
+      const h = await hRes.json();
+      const d = await dRes.json();
+      $("healthText").textContent = `v${h.version} · ${h.documents} docs · ${h.chunks} chunks`;
+      $("engineBadge").textContent = h.engine_default;
+      $("docCount").textContent = String(d.total);
+      $("docsList").innerHTML = d.items.map((doc) => `
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:6px 0;border-bottom:1px solid var(--border);font-size:12.5px;">
+          <span style="min-width:0;overflow-wrap:anywhere;"><strong>${esc(doc.title)}</strong> <span class="muted mono">(${esc(doc.doc_id)})</span></span>
+          <span class="badge" style="white-space:nowrap;flex-shrink:0;">${doc.chunk_count} chunks</span>
+        </div>
+      `).join("");
+    }
+
+    async function loadEval() {
+      const res = await fetch("/api/eval");
+      const data = await res.json();
+      if (!data.available || !data.modes.length) {
+        $("evalBody").innerHTML = '<tr><td colspan="8" class="muted">Run <code>python eval/run_eval.py</code> to generate metrics.</td></tr>';
+        return;
+      }
+      $("evalMeta").textContent = `${data.dataset_cases} cases (${data.corpus.documents} docs)`;
+      $("evalBody").innerHTML = data.modes.map((m) => `
+        <tr>
+          <td class="mono"><strong>${esc(m.mode)}</strong></td>
+          <td class="mono">${m.recall_at_3}%</td>
+          <td class="mono">${m.recall_at_5}%</td>
+          <td class="mono">${m.mrr_at_5}</td>
+          <td class="mono">${m.answer_fact_match_pct}%</td>
+          <td class="mono"><span class="badge badge-green">${m.citation_precision_pct}%</span></td>
+          <td class="mono">${m.abstention_accuracy_pct}%</td>
+          <td class="mono">${m.latency_p50_ms} ms</td>
+        </tr>
+      `).join("");
+    }
+
+    async function runAsk() {
+      const q = $("questionInput").value.trim();
+      if (!q) return;
+      $("btnAsk").disabled = true;
+      $("gateBadge").className = "badge";
+      $("gateBadge").textContent = "Running...";
+      try {
+        const res = await fetch("/api/ask", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ question: q, mode: $("modeSelect").value, top_k: 5 }),
+        });
+        const data = await res.json();
+        $("engineBadge").textContent = data.engine;
+        $("latencyText").textContent = `${data.latency_ms} ms · ${data.mode}`;
+
+        if (data.abstained) {
+          $("gateBadge").className = "badge badge-amber";
+          $("gateBadge").textContent = "ABSTAINED (NO SUPPORT)";
+        } else if (data.verification.passed) {
+          $("gateBadge").className = "badge badge-green";
+          $("gateBadge").textContent = `VERIFIED ${data.verification.verified_claims}/${data.verification.total_claims} CLAIMS`;
+        } else {
+          $("gateBadge").className = "badge badge-rose";
+          $("gateBadge").textContent = `BLOCKED ${data.verification.blocked_claims} UNVERIFIED`;
+        }
+
+        $("answerBox").innerHTML = formatAnswerWithTags(data.answer);
+        $("answerBox").querySelectorAll(".cite-tag").forEach((tag) => {
+          tag.addEventListener("click", () => {
+            const cid = tag.dataset.cid;
+            document.querySelectorAll(".chunk-card").forEach((el) => {
+              const hit = el.dataset.cid === cid;
+              el.classList.toggle("highlight", hit);
+              if (hit) el.scrollIntoView({ behavior: "smooth", block: "nearest" });
+            });
+          });
+        });
+
+        $("traceCount").textContent = `${data.trace.length} steps`;
+        $("traceBox").innerHTML = data.trace.map((t) => `
+          <div class="trace-item">
+            <span class="step-num">${t.step}</span>
+            <div>
+              <div class="mono" style="font-weight: 600;">${esc(t.tool)}</div>
+              <div class="muted">${esc(t.result_summary)}</div>
+            </div>
+            <span class="mono muted">${t.ms}ms</span>
+          </div>
+        `).join("");
+
+        $("citeCount").textContent = `${data.citations.length} chunks`;
+        $("citationsBox").innerHTML = data.citations.length
+          ? data.citations.map((c) => `
+              <div class="chunk-card" data-cid="${esc(c.chunk_id)}">
+                <div class="chunk-head">
+                  <span class="badge">${esc(c.chunk_id)}</span>
+                  <span class="muted mono">${esc(c.title)} · bm25#${c.bm25_rank ?? "-"} · cos ${c.cosine_sim ?? "-"}</span>
+                </div>
+                <div class="chunk-text">${esc(c.text)}</div>
+              </div>
+            `).join("")
+          : '<div class="muted">No supporting chunks met verification threshold.</div>';
+      } finally {
+        $("btnAsk").disabled = false;
+      }
+    }
+
+    $("btnAsk").addEventListener("click", runAsk);
+    document.querySelectorAll(".chip").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        $("questionInput").value = btn.dataset.q;
+        runAsk();
+      });
+    });
+
+    $("btnUpload").addEventListener("click", async () => {
+      const f = $("uploadFile").files?.[0];
+      if (!f) { $("uploadMsg").textContent = "Select a .md or .txt file first."; return; }
+      const fd = new FormData();
+      fd.append("file", f);
+      const res = await fetch("/api/documents/upload", { method: "POST", body: fd });
+      const data = await res.json();
+      $("uploadMsg").textContent = res.ok ? `Indexed ${data.doc_id} (${data.chunks_indexed} chunks).` : `Error: ${data.detail}`;
+      await loadHealthAndDocs();
+    });
+
+    loadHealthAndDocs().then(runAsk);
+    loadEval();
+  </script>
+</body>
+</html>

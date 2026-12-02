@@ -1,0 +1,57 @@
+{
+  "generated_at_utc": "2026-12-02T15:55:47.507192+00:00",
+  "corpus": {
+    "documents": 8,
+    "chunks": 24
+  },
+  "dataset_cases": 40,
+  "environment": {
+    "platform": "Windows-11-10.0.26100-SP0",
+    "python": "3.13.5",
+    "engine": "offline_extractive (zero API keys)"
+  },
+  "modes": [
+    {
+      "mode": "bm25",
+      "answerable_cases": 34,
+      "unanswerable_cases": 6,
+      "recall_at_3": 100.0,
+      "recall_at_5": 100.0,
+      "mrr_at_5": 1.0,
+      "answer_fact_match_pct": 97.06,
+      "citation_precision_pct": 100.0,
+      "verified_faithfulness_pct": 97.06,
+      "abstention_accuracy_pct": 100.0,
+      "latency_p50_ms": 2.74,
+      "latency_p95_ms": 3.98
+    },
+    {
+      "mode": "dense",
+      "answerable_cases": 34,
+      "unanswerable_cases": 6,
+      "recall_at_3": 100.0,
+      "recall_at_5": 100.0,
+      "mrr_at_5": 0.9853,
+      "answer_fact_match_pct": 97.06,
+      "citation_precision_pct": 100.0,
+      "verified_faithfulness_pct": 97.06,
+      "abstention_accuracy_pct": 100.0,
+      "latency_p50_ms": 1.75,
+      "latency_p95_ms": 2.64
+    },
+    {
+      "mode": "hybrid",
+      "answerable_cases": 34,
+      "unanswerable_cases": 6,
+      "recall_at_3": 100.0,
+      "recall_at_5": 100.0,
+      "mrr_at_5": 1.0,
+      "answer_fact_match_pct": 97.06,
+      "citation_precision_pct": 100.0,
+      "verified_faithfulness_pct": 97.06,
+      "abstention_accuracy_pct": 100.0,
+      "latency_p50_ms": 4.14,
+      "latency_p95_ms": 9.52
+    }
+  ]
+}

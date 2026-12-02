@@ -1,0 +1,10 @@
+services:
+  open-cite-rag:
+    build: .
+    ports:
+      - "8090:8090"
+    environment:
+      OPEN_CITE_HOST: 0.0.0.0
+      OPEN_CITE_PORT: 8090
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+    restart: unless-stopped
