@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -11,9 +13,13 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
-from open_cite_rag import __version__
-from open_cite_rag.agent import CitedRAGAgent
-from open_cite_rag.retriever import HybridIndex, RetrievalMode
+_SRC_DIR = str(Path(__file__).resolve().parents[2])
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
+
+from open_cite_rag import __version__  # noqa: E402
+from open_cite_rag.agent import CitedRAGAgent  # noqa: E402
+from open_cite_rag.retriever import HybridIndex, RetrievalMode  # noqa: E402
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -35,7 +41,12 @@ def _resolve_corpus_dir() -> Path:
 
 
 def _resolve_db_path() -> Path:
-    return Path(os.environ.get("OPEN_CITE_DB_PATH", "./data/index.sqlite3")).resolve()
+    env = os.environ.get("OPEN_CITE_DB_PATH")
+    if env:
+        return Path(env).resolve()
+    if os.environ.get("VERCEL") or os.environ.get("AWS_LAMBDA_FUNCTION_NAME"):
+        return Path(tempfile.gettempdir()) / "open_cite_rag_index.sqlite3"
+    return Path("./data/index.sqlite3").resolve()
 
 
 def _resolve_eval_file() -> Path:

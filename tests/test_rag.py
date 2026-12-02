@@ -120,6 +120,18 @@ def test_fastapi_studio_and_live_upload(sample_index: HybridIndex) -> None:
     assert body["verification"]["passed"] is True
 
 
+def test_vercel_serverless_db_path_uses_tempdir(monkeypatch: pytest.MonkeyPatch) -> None:
+    import tempfile
+
+    from open_cite_rag.web.app import _resolve_db_path
+
+    monkeypatch.delenv("OPEN_CITE_DB_PATH", raising=False)
+    monkeypatch.setenv("VERCEL", "1")
+    db_path = _resolve_db_path()
+    assert db_path.parent == Path(tempfile.gettempdir())
+    assert db_path.name == "open_cite_rag_index.sqlite3"
+
+
 def test_cli_index_and_ask(tmp_path: Path) -> None:
     repo_root = Path(__file__).resolve().parents[1]
     db = tmp_path / "cli_test.sqlite3"
