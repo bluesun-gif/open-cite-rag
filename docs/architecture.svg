@@ -16,14 +16,14 @@
     .chip { font: 600 11px 'Cascadia Code', Consolas, monospace; fill: #34D399; }
   </style>
   <rect width="1120" height="340" rx="14" fill="url(#bg)"/>
-  <text x="28" y="36" class="title">open-cite-rag — Hybrid RRF + Tool-Calling Agent + Mandatory Verbatim Citation Gate</text>
-  <text x="28" y="56" class="sub">Zero API keys required offline · Optional Gemini Free Tier · Deterministic claim &amp; number verification</text>
+  <text x="28" y="36" class="title">open-cite-rag v0.2 — BM25 + Hashed/BGE Hybrid RRF + Mandatory Verbatim Citation Gate</text>
+  <text x="28" y="56" class="sub">Zero-download hashed baseline · Optional fastembed BAAI/bge-small-en-v1.5 · Deterministic claim &amp; number verification</text>
 
   <rect x="28" y="88" width="185" height="126" rx="10" fill="#172133" stroke="#334155" stroke-width="1.5"/>
   <text x="44" y="114" class="box-t">1. Corpus Index</text>
   <text x="44" y="138" class="box-s">Markdown / TXT chunker</text>
   <text x="44" y="156" class="box-s">SQLite FTS5 (BM25)</text>
-  <text x="44" y="174" class="box-s">384-d Dense Vectors</text>
+  <text x="44" y="174" class="box-s">Hashed OR BGE (fastembed)</text>
   <text x="44" y="198" class="chip">Stable doc#cN IDs</text>
 
   <line x1="213" y1="151" x2="249" y2="151" stroke="#38BDF8" stroke-width="2" marker-end="url(#arrow)"/>
@@ -63,6 +63,6 @@
   <text x="980" y="198" class="chip">CI Gate</text>
 
   <rect x="28" y="244" width="1064" height="66" rx="10" fill="#0F172A" stroke="#243249"/>
-  <text x="48" y="271" class="box-t">Evaluation Metrics Measured by eval/run_eval.py</text>
-  <text x="48" y="295" class="box-s">Recall@3 · Recall@5 · MRR@5 · Fact Match · Citation Precision · Verified Faithfulness · Abstention Accuracy (6 Traps) · p50/p95 ms</text>
+  <text x="48" y="271" class="box-t">Dual-Split Evaluation Measured by eval/run_eval.py (Self-Written 40 + Paraphrase 24)</text>
+  <text x="48" y="295" class="box-s">bm25 / hashed / bge / hybrid · Recall@1/3/5 · MRR@5 · Fact Match · Citation Precision · Abstention (6 Traps) · p50/p95 ms</text>
 </svg>

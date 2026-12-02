@@ -19,7 +19,13 @@ if _SRC_DIR not in sys.path:
 
 from open_cite_rag import __version__  # noqa: E402
 from open_cite_rag.agent import CitedRAGAgent  # noqa: E402
-from open_cite_rag.retriever import HybridIndex, RetrievalMode  # noqa: E402
+from open_cite_rag.retriever import (  # noqa: E402
+    DEFAULT_BGE_MODEL,
+    HybridIndex,
+    RetrievalMode,
+    RetrieverBackend,
+    is_bge_available,
+)
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -27,6 +33,7 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 class AskRequest(BaseModel):
     question: str = Field(min_length=2, max_length=1000)
     mode: RetrievalMode = "hybrid"
+    retriever: RetrieverBackend | None = None
     top_k: int = Field(default=5, ge=1, le=15)
     doc_filter: str | None = None
     offline: bool = False
@@ -40,13 +47,18 @@ def _resolve_corpus_dir() -> Path:
     return cand if cand.exists() else Path("./data/corpus").resolve()
 
 
-def _resolve_db_path() -> Path:
+def _resolve_db_path(retriever: RetrieverBackend = "hashed") -> Path:
     env = os.environ.get("OPEN_CITE_DB_PATH")
     if env:
-        return Path(env).resolve()
+        p = Path(env).resolve()
+        if retriever == "bge" and not p.stem.endswith("_bge"):
+            return p.with_name(f"{p.stem}_bge{p.suffix}")
+        return p
+    fname = "open_cite_rag_bge.sqlite3" if retriever == "bge" else "open_cite_rag_index.sqlite3"
     if os.environ.get("VERCEL") or os.environ.get("AWS_LAMBDA_FUNCTION_NAME"):
-        return Path(tempfile.gettempdir()) / "open_cite_rag_index.sqlite3"
-    return Path("./data/index.sqlite3").resolve()
+        return Path(tempfile.gettempdir()) / fname
+    local_name = "index_bge.sqlite3" if retriever == "bge" else "index.sqlite3"
+    return Path(f"./data/{local_name}").resolve()
 
 
 def _resolve_eval_file() -> Path:
@@ -54,25 +66,61 @@ def _resolve_eval_file() -> Path:
     return cand if cand.exists() else Path("./eval/results/latest_eval.json").resolve()
 
 
-def create_app(index: HybridIndex | None = None) -> FastAPI:
+def create_app(
+    index: HybridIndex | None = None,
+    *,
+    default_retriever: RetrieverBackend | None = None,
+) -> FastAPI:
     app = FastAPI(
         title="open-cite-rag Studio API",
         version=__version__,
         description=(
-            "Local-first Agentic RAG with tool calling, hybrid RRF search, "
-            "and strict verbatim citation verification."
+            "Local-first Agentic RAG with SQLite FTS5 BM25, feature-hashed or fastembed BGE embeddings, "
+            "RRF hybrid search, safe AST tool calling, and strict verbatim citation verification."
         ),
     )
 
-    if index is not None:
-        rag_index = index
-    else:
-        rag_index = HybridIndex(_resolve_db_path())
-        corpus_dir = _resolve_corpus_dir()
-        if not rag_index.list_documents() and corpus_dir.exists():
-            rag_index.index_directory(corpus_dir)
+    env_ret = os.environ.get("OPEN_CITE_RETRIEVER", "hashed").strip().lower()
+    active_default: RetrieverBackend = (
+        index.retriever
+        if index is not None
+        else (default_retriever or ("bge" if env_ret == "bge" else "hashed"))
+    )
 
-    agent = CitedRAGAgent(rag_index)
+    corpus_dir = _resolve_corpus_dir()
+    indices: dict[RetrieverBackend, HybridIndex] = {}
+    agents: dict[RetrieverBackend, CitedRAGAgent] = {}
+
+    if index is not None:
+        indices[index.retriever] = index
+        agents[index.retriever] = CitedRAGAgent(index)
+    else:
+        primary_idx = HybridIndex(_resolve_db_path(active_default), retriever=active_default)
+        if not primary_idx.list_documents() and corpus_dir.exists():
+            primary_idx.index_directory(corpus_dir)
+        indices[active_default] = primary_idx
+        agents[active_default] = CitedRAGAgent(primary_idx)
+
+    def _get_backend(req_retriever: RetrieverBackend | None) -> tuple[HybridIndex, CitedRAGAgent]:
+        target: RetrieverBackend = req_retriever or active_default
+        if target in indices:
+            return indices[target], agents[target]
+        if target == "bge" and not is_bge_available():
+            raise HTTPException(
+                status_code=400,
+                detail="BGE retriever requires fastembed. Install with: pip install -e \".[embed]\"",
+            )
+        # Lazy-open secondary index synced with the primary index documents
+        db_p = ":memory:" if indices[active_default].db_path == ":memory:" else _resolve_db_path(target)
+        new_idx = HybridIndex(db_p, retriever=target)
+        if not new_idx.list_documents() and corpus_dir.exists():
+            new_idx.index_directory(corpus_dir)
+        indices[target] = new_idx
+        agents[target] = CitedRAGAgent(new_idx)
+        return new_idx, agents[target]
+
+    primary_index = indices[active_default]
+    primary_agent = agents[active_default]
 
     @app.get("/", response_class=HTMLResponse, include_in_schema=False)
     def home() -> HTMLResponse:
@@ -80,19 +128,25 @@ def create_app(index: HybridIndex | None = None) -> FastAPI:
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:
-        docs = rag_index.list_documents()
+        docs = primary_index.list_documents()
         return {
             "status": "ok",
             "version": __version__,
             "documents": len(docs),
             "chunks": sum(d["chunk_count"] for d in docs),
-            "llm_configured": bool(agent.gemini_api_key),
-            "engine_default": f"gemini:{agent.gemini_model}" if agent.gemini_api_key else "offline_extractive",
+            "default_retriever": active_default,
+            "model_id": primary_index.model_id,
+            "bge_available": is_bge_available(),
+            "bge_model": DEFAULT_BGE_MODEL,
+            "llm_configured": bool(primary_agent.gemini_api_key),
+            "engine_default": (
+                f"gemini:{primary_agent.gemini_model}" if primary_agent.gemini_api_key else "offline_extractive"
+            ),
         }
 
     @app.get("/api/documents")
     def list_docs() -> dict[str, Any]:
-        docs = rag_index.list_documents()
+        docs = primary_index.list_documents()
         return {"total": len(docs), "items": docs}
 
     @app.post("/api/documents/upload")
@@ -113,12 +167,18 @@ def create_app(index: HybridIndex | None = None) -> FastAPI:
             (ln.lstrip("#").strip() for ln in text.splitlines() if ln.strip().startswith("#")),
             doc_id,
         )
-        n_chunks = rag_index.upsert_document(doc_id, inferred_title, text, source_path=fname)
+        n_chunks = 0
+        for idx_obj in indices.values():
+            n_chunks = idx_obj.upsert_document(doc_id, inferred_title, text, source_path=fname)
         return {"doc_id": doc_id, "title": inferred_title, "chunks_indexed": n_chunks}
 
     @app.post("/api/ask")
     def ask_question(body: AskRequest) -> dict[str, Any]:
-        res = agent.answer(
+        req_ret = body.retriever
+        if req_ret is None and body.mode in {"hashed", "bge"}:
+            req_ret = body.mode  # type: ignore[assignment]
+        _, ag = _get_backend(req_ret)
+        res = ag.answer(
             body.question,
             mode=body.mode,
             top_k=body.top_k,
@@ -131,7 +191,7 @@ def create_app(index: HybridIndex | None = None) -> FastAPI:
     def get_eval_report() -> dict[str, Any]:
         ef = _resolve_eval_file()
         if not ef.exists():
-            return {"available": False, "modes": []}
+            return {"available": False, "splits": {}, "modes": []}
         return {"available": True, **json.loads(ef.read_text(encoding="utf-8"))}
 
     return app

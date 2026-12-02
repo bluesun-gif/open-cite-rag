@@ -12,7 +12,7 @@ from typing import Any
 
 import httpx
 
-from open_cite_rag.retriever import ChunkHit, HybridIndex, RetrievalMode, tokenize
+from open_cite_rag.retriever import ChunkHit, HybridIndex, RetrievalMode, RetrieverBackend, tokenize
 from open_cite_rag.verifier import VerificationReport, verify_answer_citations
 
 _SAFE_OPS = {
@@ -51,6 +51,8 @@ def safe_calculate(expression: str) -> float:
 class AgentResponse:
     question: str
     mode: RetrievalMode
+    retriever: RetrieverBackend
+    model_id: str
     engine: str
     answer: str
     abstained: bool
@@ -63,6 +65,8 @@ class AgentResponse:
         return {
             "question": self.question,
             "mode": self.mode,
+            "retriever": self.retriever,
+            "model_id": self.model_id,
             "engine": self.engine,
             "answer": self.answer,
             "abstained": self.abstained,
@@ -83,14 +87,19 @@ class CitedRAGAgent:
         gemini_api_key: str | None = None,
         gemini_model: str = "gemini-3.1-flash-lite",
         abstention_min_overlap: float = 0.28,
-        abstention_min_cosine: float = 0.19,
+        abstention_min_cosine: float | None = None,
     ) -> None:
         self.index = index
         raw_key = gemini_api_key if gemini_api_key is not None else os.environ.get("GEMINI_API_KEY", "")
         self.gemini_api_key = raw_key.strip()
         self.gemini_model = gemini_model
         self.abstention_min_overlap = abstention_min_overlap
-        self.abstention_min_cosine = abstention_min_cosine
+        # BGE cosine similarities sit in a higher baseline band (~0.45-0.55 for unrelated prose vs >0.63 for matches)
+        if abstention_min_cosine is not None:
+            self.abstention_min_cosine = abstention_min_cosine
+        else:
+            self.abstention_min_cosine = 0.63 if index.retriever == "bge" else 0.19
+        self._sentence_vec_cache: dict[str, Any] = {}
 
     def _split_sentences(self, text: str) -> list[str]:
         parts = re.split(r"(?<=[.!?])\s+", text.replace("\n", " ").strip())
@@ -106,20 +115,49 @@ class CitedRAGAgent:
         if not q_tokens:
             return []
 
-        scored: list[tuple[float, str, ChunkHit]] = []
+        candidates: list[tuple[int, str, ChunkHit]] = []
         seen_texts: set[str] = set()
         for rank_idx, hit in enumerate(hits):
-            rank_bonus = 1.0 / (1.0 + 0.18 * rank_idx)
             for sent in self._split_sentences(hit.text):
                 key = sent.lower()
                 if key in seen_texts:
                     continue
                 seen_texts.add(key)
-                s_tokens = set(tokenize(sent))
-                if not s_tokens:
-                    continue
-                overlap = len(q_tokens & s_tokens) / max(1, len(q_tokens))
-                num_boost = 0.08 if any(ch.isdigit() for ch in sent) else 0.0
+                candidates.append((rank_idx, sent, hit))
+        if not candidates:
+            return []
+
+        # When learned BGE embeddings are active, score candidate sentences semantically so
+        # zero-lexical-overlap paraphrases still select the right source sentence cleanly.
+        sent_sims: list[float] | None = None
+        if self.index.retriever == "bge":
+            import numpy as np
+
+            q_vec = self.index.embedder.embed_query(question)
+            cand_texts = [s for _, s, _ in candidates]
+            missing = [s for s in cand_texts if s not in self._sentence_vec_cache]
+            if missing:
+                new_vecs = self.index.embedder.embed_documents(missing)
+                for s_txt, vec in zip(missing, new_vecs, strict=True):
+                    self._sentence_vec_cache[s_txt] = vec
+            s_vecs = np.vstack([self._sentence_vec_cache[s] for s in cand_texts])
+            sent_sims = [float(x) for x in (s_vecs @ q_vec).tolist()]
+
+        scored: list[tuple[float, str, ChunkHit]] = []
+        for idx_c, (rank_idx, sent, hit) in enumerate(candidates):
+            rank_bonus = 1.0 / (1.0 + 0.18 * rank_idx)
+            s_tokens = set(tokenize(sent))
+            if not s_tokens:
+                continue
+            overlap = len(q_tokens & s_tokens) / max(1, len(q_tokens))
+            num_boost = 0.08 if any(ch.isdigit() for ch in sent) else 0.0
+            if sent_sims is not None:
+                sem = sent_sims[idx_c]
+                bge_rank_bonus = 1.0 / (1.0 + 0.05 * rank_idx)
+                score = (0.72 * sem + 0.28 * overlap + num_boost) * bge_rank_bonus
+                if sem >= 0.50 or overlap > 0.0:
+                    scored.append((score, sent, hit))
+            else:
                 score = (overlap * 0.85 + num_boost) * rank_bonus + 0.15 * (hit.cosine_sim or 0.0)
                 if overlap > 0.0:
                     scored.append((score, sent, hit))
@@ -148,7 +186,6 @@ class CitedRAGAgent:
         if not needs_calc or not selected:
             return None, set()
 
-        # Look for explicit arithmetic cue like "3x", "4 workers", "combined", or two distinct numbers in top evidence
         nums: list[tuple[float, str, str]] = []
         for sent, hit, _ in selected[:2]:
             for m in re.findall(r"\b(\d+(?:\.\d+)?)\b", sent):
@@ -216,15 +253,21 @@ class CitedRAGAgent:
         t_start = time.perf_counter()
         trace: list[dict[str, Any]] = []
 
-        # Tool 1: hybrid_search
+        # Tool 1: search (hybrid / bm25 / hashed / bge)
         t0 = time.perf_counter()
         hits = self.index.search(question, mode=mode, top_k=top_k, doc_filter=doc_filter)
         trace.append(
             {
                 "step": 1,
                 "tool": "hybrid_search",
-                "args": {"query": question, "mode": mode, "top_k": top_k, "doc_filter": doc_filter},
-                "result_summary": f"Returned {len(hits)} chunks"
+                "args": {
+                    "query": question,
+                    "mode": mode,
+                    "retriever": self.index.retriever,
+                    "top_k": top_k,
+                    "doc_filter": doc_filter,
+                },
+                "result_summary": f"Returned {len(hits)} chunks via {mode}/{self.index.retriever}"
                 + (f" (top={hits[0].chunk_id})" if hits else ""),
                 "ms": round((time.perf_counter() - t0) * 1000.0, 2),
             }
@@ -232,11 +275,28 @@ class CitedRAGAgent:
 
         # Tool 2: expand top chunk context window if we got a strong lead
         evidence_map: dict[str, str] = {h.chunk_id: h.text for h in hits}
+        expanded_hits: list[ChunkHit] = list(hits)
+        seen_hit_ids = {h.chunk_id for h in hits}
         if hits:
             t1 = time.perf_counter()
             neighbors = self.index.get_chunk_window(hits[0].doc_id, hits[0].chunk_index, radius=1)
             for nb in neighbors:
                 evidence_map.setdefault(nb["chunk_id"], nb["text"])
+                if nb["chunk_id"] not in seen_hit_ids:
+                    seen_hit_ids.add(nb["chunk_id"])
+                    expanded_hits.append(
+                        ChunkHit(
+                            chunk_id=nb["chunk_id"],
+                            doc_id=nb["doc_id"],
+                            title=nb["title"],
+                            chunk_index=nb["chunk_index"],
+                            heading=nb["heading"],
+                            text=nb["text"],
+                            score=hits[0].score * 0.9,
+                            cosine_sim=hits[0].cosine_sim,
+                            retriever=self.index.retriever,
+                        )
+                    )
             trace.append(
                 {
                     "step": 2,
@@ -264,7 +324,11 @@ class CitedRAGAgent:
                 {
                     "step": len(trace) + 1,
                     "tool": "citation_gate",
-                    "args": {"best_overlap": round(best_overlap, 3), "best_cosine": round(best_cos, 3)},
+                    "args": {
+                        "best_overlap": round(best_overlap, 3),
+                        "best_cosine": round(best_cos, 3),
+                        "cosine_threshold": self.abstention_min_cosine,
+                    },
                     "result_summary": "Abstained cleanly (below support threshold)",
                     "ms": 0.1,
                 }
@@ -272,6 +336,8 @@ class CitedRAGAgent:
             return AgentResponse(
                 question=question,
                 mode=mode,
+                retriever=self.index.retriever,
+                model_id=self.index.model_id,
                 engine="offline_extractive",
                 answer=abstain_text,
                 abstained=True,
@@ -281,7 +347,7 @@ class CitedRAGAgent:
                 trace=trace,
             )
 
-        selected = self._select_best_sentences(question, hits, max_sentences=3)
+        selected = self._select_best_sentences(question, expanded_hits, max_sentences=3)
         calc_sentence, calc_nums = self._maybe_compute_arithmetic(question, selected, trace)
 
         engine = "offline_extractive"
@@ -332,13 +398,15 @@ class CitedRAGAgent:
         )
 
         cited_ids = {cid for c in ver.claims if c.verified for cid in c.cited_ids}
-        cited_hits = [h.to_dict() for h in hits if h.chunk_id in cited_ids]
+        cited_hits = [h.to_dict() for h in expanded_hits if h.chunk_id in cited_ids]
         if not cited_hits and not ver.abstained:
             cited_hits = [h.to_dict() for h in hits[:3]]
 
         return AgentResponse(
             question=question,
             mode=mode,
+            retriever=self.index.retriever,
+            model_id=self.index.model_id,
             engine=engine,
             answer=ver.verified_answer,
             abstained=ver.abstained,

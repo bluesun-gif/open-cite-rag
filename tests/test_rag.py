@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
+import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
+from open_cite_rag import __version__
 from open_cite_rag.agent import CitedRAGAgent, safe_calculate
+from open_cite_rag.cli import build_parser
 from open_cite_rag.cli import main as cli_main
-from open_cite_rag.retriever import HybridIndex
+from open_cite_rag.retriever import HybridIndex, build_embedder, is_bge_available
 from open_cite_rag.verifier import verify_answer_citations
+from open_cite_rag.web import app as web_app_module
 from open_cite_rag.web.app import create_app
 
 
@@ -135,5 +140,144 @@ def test_vercel_serverless_db_path_uses_tempdir(monkeypatch: pytest.MonkeyPatch)
 def test_cli_index_and_ask(tmp_path: Path) -> None:
     repo_root = Path(__file__).resolve().parents[1]
     db = tmp_path / "cli_test.sqlite3"
-    assert cli_main(["index", "--corpus", str(repo_root / "data" / "corpus"), "--db", str(db)]) == 0
-    assert cli_main(["ask", "What RRF constant k is used?", "--db", str(db), "--offline"]) == 0
+    corpus = str(repo_root / "data" / "corpus")
+    assert cli_main(["index", "--corpus", corpus, "--db", str(db), "--retriever", "hashed"]) == 0
+    assert cli_main(["ask", "What RRF constant k is used?", "--db", str(db), "--retriever", "hashed", "--offline"]) == 0
+
+
+def test_retriever_factory_and_invalid_backend() -> None:
+    emb = build_embedder("hashed")
+    assert emb.backend_name == "hashed"
+    assert emb.model_id == "blake2b-ngram-hash-384d"
+    v = emb.embed_query("HMAC-SHA256 webhook signature")
+    assert v.shape == (384,)
+    assert pytest.approx(float(np.linalg.norm(v)), abs=1e-4) == 1.0
+    with pytest.raises(ValueError):
+        build_embedder("unknown_backend")  # type: ignore[arg-type]
+
+
+class _MockSemanticBgeEmbedder:
+    """Zero-download mock BGE embedder testing semantic paraphrase scoring & DB re-embedding in CI."""
+
+    backend_name = "bge"
+    model_id = "mock-bge-small-test"
+    dim = 4
+
+    def _encode(self, text: str) -> np.ndarray:
+        low = text.lower()
+        if any(w in low for w in ("outage", "uptime", "21.6", "availability", "reliability")):
+            vec = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+        elif any(w in low for w in ("webhook", "hmac", "callback", "stale", "300")):
+            vec = np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32)
+        else:
+            vec = np.array([0.0, 0.0, 1.0, 0.0], dtype=np.float32)
+        return vec / float(np.linalg.norm(vec))
+
+    def embed_documents(self, texts: list[str]) -> np.ndarray:
+        if not texts:
+            return np.zeros((0, self.dim), dtype=np.float32)
+        return np.vstack([self._encode(t) for t in texts]).astype(np.float32)
+
+    def embed_query(self, text: str) -> np.ndarray:
+        return self._encode(text)
+
+
+def test_bge_protocol_semantic_paraphrase_and_db_reembedding(tmp_path: Path) -> None:
+    db = tmp_path / "switch_backend.sqlite3"
+    idx_hashed = HybridIndex(db, retriever="hashed")
+    idx_hashed.upsert_document(
+        "sla_doc",
+        "Service Availability SLA",
+        "The monthly uptime SLA is 99.95%, which leaves an error budget of 21.6 minutes per 30-day month.",
+    )
+    idx_hashed.upsert_document(
+        "hook_doc",
+        "Webhook Security",
+        "Receivers reject stale requests older than 300 seconds with HTTP 401.",
+    )
+    idx_hashed.close()
+
+    # Re-open same SQLite DB with BGE embedder -> triggers automatic backend re-embedding
+    idx_bge = HybridIndex(db, embedder=_MockSemanticBgeEmbedder())
+    try:
+        agent = CitedRAGAgent(idx_bge, gemini_api_key="")
+        res = agent.answer(
+            "How much unplanned outage time per month is tolerated before breaching reliability guarantees?",
+            mode="bge",
+            use_llm=False,
+        )
+        assert res.abstained is False
+        assert res.retriever == "bge"
+        assert "21.6" in res.answer
+        assert res.verification.passed is True
+    finally:
+        idx_bge.close()
+
+
+def test_cli_parser_and_api_missing_bge_returns_400(sample_index: HybridIndex, monkeypatch: pytest.MonkeyPatch) -> None:
+    parser = build_parser()
+    ns = parser.parse_args(["ask", "test question", "--retriever", "bge", "--mode", "bge"])
+    assert ns.retriever == "bge" and ns.mode == "bge"
+
+    monkeypatch.setattr(web_app_module, "is_bge_available", lambda: False)
+    app = create_app(index=sample_index)
+    client = TestClient(app)
+
+    h = client.get("/api/health").json()
+    assert h["version"] == __version__
+    assert h["default_retriever"] == "hashed"
+    assert h["bge_available"] is False
+
+    resp = client.post("/api/ask", json={"question": "test paraphrase", "mode": "bge", "retriever": "bge"})
+    assert resp.status_code == 400
+    assert "fastembed" in resp.json()["detail"].lower()
+
+
+def test_paraphrase_dataset_and_dual_split_eval_smoke() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    para = json.loads((repo_root / "eval" / "paraphrase_dataset.json").read_text(encoding="utf-8"))
+    paraphrases = [x for x in para if not x["should_abstain"]]
+    traps = [x for x in para if x["should_abstain"]]
+    assert len(paraphrases) >= 20
+    assert len(traps) >= 6
+
+    import sys
+
+    sys.path.insert(0, str(repo_root))
+    from eval.run_eval import main as eval_main
+
+    assert eval_main(["--retriever", "hashed", "--no-write"]) == 0
+
+
+@pytest.mark.skipif(not is_bge_available(), reason="fastembed optional extra not installed")
+def test_real_fastembed_bge_paraphrase_and_abstention() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    q_para = (
+        "How old can a signed callback event be before the receiver refuses it "
+        "as stale to stop re-transmission abuse?"
+    )
+    idx_bge = HybridIndex(":memory:", retriever="bge")
+    idx_hash = HybridIndex(":memory:", retriever="hashed")
+    try:
+        idx_bge.index_directory(repo_root / "data" / "corpus")
+        idx_hash.index_directory(repo_root / "data" / "corpus")
+
+        # Hashed lexical baseline fails on this zero-overlap paraphrase while BGE succeeds
+        res_hash = CitedRAGAgent(idx_hash, gemini_api_key="").answer(q_para, mode="hashed", use_llm=False)
+        assert "300 seconds" not in res_hash.answer
+
+        agent = CitedRAGAgent(idx_bge, gemini_api_key="")
+        res = agent.answer(q_para, mode="bge", use_llm=False)
+        assert res.abstained is False
+        assert "300 seconds" in res.answer and "401" in res.answer
+        assert res.verification.passed is True
+
+        trap = agent.answer(
+            "What is the corporate headquarters street address in Zurich for QuantumBanana Airlines?",
+            mode="bge",
+            use_llm=False,
+        )
+        assert trap.abstained is True
+    finally:
+        idx_bge.close()
+        idx_hash.close()

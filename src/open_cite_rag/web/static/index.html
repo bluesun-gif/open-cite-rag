@@ -65,6 +65,10 @@
     table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
     th, td { padding: 8px 9px; text-align: left; border-bottom: 1px solid var(--border); white-space: nowrap; }
     th { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; }
+    .split-tabs { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+    .tab-btn { background: var(--surface-2); border: 1px solid var(--border); color: var(--muted); padding: 6px 12px; border-radius: 8px; font-size: 12px; font-weight: 600; cursor: pointer; font-family: var(--mono); }
+    .tab-btn.active { border-color: var(--accent); color: var(--accent); background: rgba(56, 189, 248, 0.12); }
+    .split-note { font-size: 12px; color: var(--muted); margin: 0 0 10px; line-height: 1.45; }
     .muted { color: var(--muted); font-size: 12.5px; }
   </style>
 </head>
@@ -93,18 +97,22 @@
           </h2>
           <textarea id="questionInput" placeholder="Ask any technical question across the indexed runbooks...">What header format and replay tolerance window are required for outgoing HMAC-SHA256 webhooks?</textarea>
           <div class="controls">
-            <select id="modeSelect">
-              <option value="hybrid" selected>Hybrid RRF (BM25 + Dense)</option>
+            <select id="retrieverSelect" aria-label="Vector retriever backend">
+              <option value="hashed">Hashed N-gram (blake2b · 0 MB)</option>
+              <option value="bge">BGE-small-en-v1.5 (fastembed)</option>
+            </select>
+            <select id="modeSelect" aria-label="Retrieval mode">
+              <option value="hybrid" selected>Hybrid RRF (BM25 + Vector)</option>
               <option value="bm25">Keyword BM25 (FTS5)</option>
-              <option value="dense">Dense Vector Cosine</option>
+              <option value="vector">Vector Only (Hashed / BGE)</option>
             </select>
             <button class="btn btn-primary" id="btnAsk">Run Cited Agent</button>
             <span class="muted mono" id="latencyText"></span>
           </div>
           <div class="prompts">
             <button class="chip" data-q="What header format and replay tolerance window are required for outgoing HMAC-SHA256 webhooks?">Webhook HMAC spec</button>
+            <button class="chip" data-q="How old can a signed callback event be before the receiver refuses it as stale to stop re-transmission abuse?">Paraphrase semantic test</button>
             <button class="chip" data-q="If the rate limit is 120 requests per minute per API key, what is the combined total for 4 nodes?">Multi-step tool + calculator</button>
-            <button class="chip" data-q="How does ByteTrack Stage 2 handle low-confidence detections during partial occlusions?">ByteTrack Stage 2</button>
             <button class="chip" data-q="What is the corporate headquarters street address in Zurich for QuantumBanana Airlines?">Unanswerable abstention trap</button>
           </div>
         </div>
@@ -122,16 +130,21 @@
 
         <div class="card">
           <h2>
-            <span>Committed 40-Case Evaluation Benchmark</span>
+            <span>Committed Dual-Split Evaluation Benchmark</span>
             <span class="badge" id="evalMeta">eval/run_eval.py</span>
           </h2>
+          <div class="split-tabs" id="splitTabs">
+            <button class="tab-btn active" data-split="paraphrase_24" id="tabParaphrase">Paraphrase 24 (Semantic)</button>
+            <button class="tab-btn" data-split="self_written_40" id="tabSelfWritten">Self-Written 40 (Direct Baseline)</button>
+          </div>
+          <p class="split-note" id="splitNote">Loading split summary...</p>
           <div class="table-wrap">
             <table>
               <thead>
                 <tr>
                   <th>Mode</th>
-                  <th>Recall@3</th>
-                  <th>Recall@5</th>
+                  <th>R@1</th>
+                  <th>R@3</th>
                   <th>MRR@5</th>
                   <th>Fact Match</th>
                   <th>Cite Prec</th>
@@ -193,12 +206,26 @@
       return esc(text).replace(/\[([A-Za-z0-9_-]+#c\d+)\]/g, '<span class="cite-tag" data-cid="$1">[$1]</span>');
     }
 
+    let evalPayload = null;
+    let activeSplit = "paraphrase_24";
+
     async function loadHealthAndDocs() {
       const [hRes, dRes] = await Promise.all([fetch("/api/health"), fetch("/api/documents")]);
       const h = await hRes.json();
       const d = await dRes.json();
-      $("healthText").textContent = `v${h.version} · ${h.documents} docs · ${h.chunks} chunks`;
+      $("healthText").textContent = `v${h.version} · ${h.documents} docs · ${h.chunks} chunks · ${h.default_retriever}`;
       $("engineBadge").textContent = h.engine_default;
+      const bgeOpt = $("retrieverSelect").querySelector('option[value="bge"]');
+      if (bgeOpt) {
+        if (!h.bge_available) {
+          bgeOpt.disabled = true;
+          bgeOpt.textContent = "BGE-small-en-v1.5 (install .[embed])";
+        } else {
+          bgeOpt.disabled = false;
+          bgeOpt.textContent = "BGE-small-en-v1.5 (fastembed)";
+        }
+      }
+      $("retrieverSelect").value = h.default_retriever === "bge" && h.bge_available ? "bge" : "hashed";
       $("docCount").textContent = String(d.total);
       $("docsList").innerHTML = d.items.map((doc) => `
         <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:6px 0;border-bottom:1px solid var(--border);font-size:12.5px;">
@@ -208,19 +235,25 @@
       `).join("");
     }
 
-    async function loadEval() {
-      const res = await fetch("/api/eval");
-      const data = await res.json();
-      if (!data.available || !data.modes.length) {
+    function renderEvalSplit(splitKey) {
+      activeSplit = splitKey;
+      document.querySelectorAll(".tab-btn").forEach((b) => {
+        b.classList.toggle("active", b.dataset.split === splitKey);
+      });
+      if (!evalPayload || !evalPayload.available) {
         $("evalBody").innerHTML = '<tr><td colspan="8" class="muted">Run <code>python eval/run_eval.py</code> to generate metrics.</td></tr>';
+        $("splitNote").textContent = "";
         return;
       }
-      $("evalMeta").textContent = `${data.dataset_cases} cases (${data.corpus.documents} docs)`;
-      $("evalBody").innerHTML = data.modes.map((m) => `
+      const sp = evalPayload.splits?.[splitKey];
+      const rows = sp ? sp.modes : (evalPayload.modes || []);
+      $("splitNote").textContent = sp?.description || "";
+      $("evalMeta").textContent = `${evalPayload.dataset_cases} total cases (${evalPayload.corpus.documents} docs)`;
+      $("evalBody").innerHTML = rows.map((m) => `
         <tr>
           <td class="mono"><strong>${esc(m.mode)}</strong></td>
+          <td class="mono">${m.recall_at_1 != null ? m.recall_at_1 + "%" : "—"}</td>
           <td class="mono">${m.recall_at_3}%</td>
-          <td class="mono">${m.recall_at_5}%</td>
           <td class="mono">${m.mrr_at_5}</td>
           <td class="mono">${m.answer_fact_match_pct}%</td>
           <td class="mono"><span class="badge badge-green">${m.citation_precision_pct}%</span></td>
@@ -230,9 +263,19 @@
       `).join("");
     }
 
+    async function loadEval() {
+      const res = await fetch("/api/eval");
+      evalPayload = await res.json();
+      const firstSplit = evalPayload.splits?.paraphrase_24 ? "paraphrase_24" : "self_written_40";
+      renderEvalSplit(firstSplit);
+    }
+
     async function runAsk() {
       const q = $("questionInput").value.trim();
       if (!q) return;
+      const retriever = $("retrieverSelect").value;
+      const rawMode = $("modeSelect").value;
+      const apiMode = rawMode === "vector" ? retriever : rawMode;
       $("btnAsk").disabled = true;
       $("gateBadge").className = "badge";
       $("gateBadge").textContent = "Running...";
@@ -240,11 +283,17 @@
         const res = await fetch("/api/ask", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ question: q, mode: $("modeSelect").value, top_k: 5 }),
+          body: JSON.stringify({ question: q, mode: apiMode, retriever, top_k: 5 }),
         });
         const data = await res.json();
-        $("engineBadge").textContent = data.engine;
-        $("latencyText").textContent = `${data.latency_ms} ms · ${data.mode}`;
+        if (!res.ok) {
+          $("gateBadge").className = "badge badge-rose";
+          $("gateBadge").textContent = "ERROR";
+          $("answerBox").textContent = data.detail || "Request failed";
+          return;
+        }
+        $("engineBadge").textContent = `${data.engine} · ${data.retriever}`;
+        $("latencyText").textContent = `${data.latency_ms} ms · ${data.mode} (${data.retriever})`;
 
         if (data.abstained) {
           $("gateBadge").className = "badge badge-amber";
@@ -299,6 +348,11 @@
     }
 
     $("btnAsk").addEventListener("click", runAsk);
+    $("retrieverSelect").addEventListener("change", runAsk);
+    $("modeSelect").addEventListener("change", runAsk);
+    document.querySelectorAll(".tab-btn").forEach((btn) => {
+      btn.addEventListener("click", () => renderEvalSplit(btn.dataset.split));
+    });
     document.querySelectorAll(".chip").forEach((btn) => {
       btn.addEventListener("click", () => {
         $("questionInput").value = btn.dataset.q;

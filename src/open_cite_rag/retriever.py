@@ -1,18 +1,22 @@
-"""SQLite FTS5 BM25 + L2-normalized dense vector hybrid retriever with Reciprocal Rank Fusion (RRF)."""
+"""SQLite FTS5 BM25 + feature-hashed or fastembed BGE-small hybrid retriever with Reciprocal Rank Fusion (RRF)."""
 
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import re
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 
 import numpy as np
 
-RetrievalMode = Literal["hybrid", "bm25", "dense"]
+RetrieverBackend = Literal["hashed", "bge"]
+RetrievalMode = Literal["hybrid", "bm25", "hashed", "bge", "dense"]
+
+DEFAULT_BGE_MODEL = "BAAI/bge-small-en-v1.5"
 
 _TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9_.-]*")
 _STOPWORDS = {
@@ -20,6 +24,22 @@ _STOPWORDS = {
     "in", "is", "it", "of", "on", "or", "that", "the", "this", "to", "what", "when",
     "where", "which", "who", "why", "with", "can", "should", "we", "our", "your",
 }
+
+_FASTEMBED_CACHE: dict[str, Any] = {}
+
+
+def is_bge_available() -> bool:
+    """Return True if optional `fastembed` backend is installed."""
+    return importlib.util.find_spec("fastembed") is not None
+
+
+class Embedder(Protocol):
+    backend_name: RetrieverBackend
+    model_id: str
+    dim: int
+
+    def embed_documents(self, texts: list[str]) -> np.ndarray: ...
+    def embed_query(self, text: str) -> np.ndarray: ...
 
 
 @dataclass(slots=True)
@@ -32,8 +52,13 @@ class ChunkHit:
     text: str
     score: float
     bm25_rank: int | None = None
-    dense_rank: int | None = None
+    vector_rank: int | None = None
     cosine_sim: float | None = None
+    retriever: RetrieverBackend = "hashed"
+
+    @property
+    def dense_rank(self) -> int | None:
+        return self.vector_rank
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -45,8 +70,10 @@ class ChunkHit:
             "text": self.text,
             "score": round(self.score, 6),
             "bm25_rank": self.bm25_rank,
-            "dense_rank": self.dense_rank,
+            "vector_rank": self.vector_rank,
+            "dense_rank": self.vector_rank,
             "cosine_sim": round(self.cosine_sim, 4) if self.cosine_sim is not None else None,
+            "retriever": self.retriever,
         }
 
 
@@ -60,11 +87,12 @@ def _char_ngrams(token: str) -> list[str]:
     return [token] + [token[i : i + 4] for i in range(len(token) - 3)]
 
 
-def embed_text_local(text: str, dim: int = 384) -> np.ndarray:
-    """Deterministic local L2-normalized semantic-hashed vector (word + bigram + char-4gram features).
+def embed_text_hashed(text: str, dim: int = 384) -> np.ndarray:
+    """Deterministic local L2-normalized feature-hashed vector (blake2b word + bigram + char-4gram).
 
-    Captures exact terms, phrases, and morphological variants (e.g. quantize/quantization,
-    retry/retries) with zero external downloads and sub-millisecond CPU latency.
+    NOTE: This is a fast zero-download lexical/morphological hashing baseline, NOT a learned neural
+    embedding model. For true semantic/synonym matching, install `pip install -e ".[embed]"` and
+    select `--retriever bge` (`BAAI/bge-small-en-v1.5`).
     """
     vec = np.zeros(dim, dtype=np.float32)
     tokens = tokenize(text)
@@ -89,6 +117,89 @@ def embed_text_local(text: str, dim: int = 384) -> np.ndarray:
     if norm > 1e-8:
         vec /= norm
     return vec
+
+
+# Backwards-compatible alias
+embed_text_local = embed_text_hashed
+
+
+class HashedNgramEmbedder:
+    """Zero-download blake2b feature-hashing vector baseline (word + bigram + char 4-grams)."""
+
+    backend_name: RetrieverBackend = "hashed"
+
+    def __init__(self, dim: int = 384) -> None:
+        self.dim = dim
+        self.model_id = f"blake2b-ngram-hash-{dim}d"
+
+    def embed_documents(self, texts: list[str]) -> np.ndarray:
+        if not texts:
+            return np.zeros((0, self.dim), dtype=np.float32)
+        return np.vstack([embed_text_hashed(t, dim=self.dim) for t in texts]).astype(np.float32)
+
+    def embed_query(self, text: str) -> np.ndarray:
+        return embed_text_hashed(text, dim=self.dim)
+
+
+class FastEmbedBgeEmbedder:
+    """Real 384-d learned dense embeddings powered by `fastembed` (`BAAI/bge-small-en-v1.5`)."""
+
+    backend_name: RetrieverBackend = "bge"
+
+    def __init__(self, model_name: str = DEFAULT_BGE_MODEL) -> None:
+        self.model_id = model_name
+        self.dim = 384
+        self._model = self._load_model(model_name)
+
+    @staticmethod
+    def _load_model(model_name: str) -> Any:
+        if model_name in _FASTEMBED_CACHE:
+            return _FASTEMBED_CACHE[model_name]
+        try:
+            from fastembed import TextEmbedding  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise ImportError(
+                "The 'bge' retriever requires fastembed. Install it with: pip install -e \".[embed]\""
+            ) from exc
+        model = TextEmbedding(model_name=model_name)
+        _FASTEMBED_CACHE[model_name] = model
+        return model
+
+    @staticmethod
+    def _l2_normalize(mat: np.ndarray) -> np.ndarray:
+        norms = np.linalg.norm(mat, axis=1, keepdims=True)
+        norms = np.where(norms > 1e-8, norms, 1.0)
+        return (mat / norms).astype(np.float32)
+
+    def embed_documents(self, texts: list[str]) -> np.ndarray:
+        if not texts:
+            return np.zeros((0, self.dim), dtype=np.float32)
+        vecs = np.vstack([np.asarray(v, dtype=np.float32) for v in self._model.embed(texts)])
+        self.dim = int(vecs.shape[1])
+        return self._l2_normalize(vecs)
+
+    def embed_query(self, text: str) -> np.ndarray:
+        # BGE-small-en-v1.5 retrieval prompt improves asymmetric query-to-passage matching
+        q_in = f"Represent this sentence for searching relevant passages: {text.strip()}"
+        vec = next(iter(self._model.embed([q_in])))
+        arr = np.asarray(vec, dtype=np.float32)
+        norm = float(np.linalg.norm(arr))
+        if norm > 1e-8:
+            arr = arr / norm
+        return arr
+
+
+def build_embedder(
+    retriever: RetrieverBackend = "hashed",
+    *,
+    vector_dim: int = 384,
+    bge_model: str = DEFAULT_BGE_MODEL,
+) -> Embedder:
+    if retriever == "hashed":
+        return HashedNgramEmbedder(dim=vector_dim)
+    if retriever == "bge":
+        return FastEmbedBgeEmbedder(model_name=bge_model)
+    raise ValueError(f"Unsupported retriever backend: {retriever!r} (expected 'hashed' or 'bge')")
 
 
 def chunk_markdown(doc_id: str, title: str, content: str, max_chars: int = 700) -> list[dict[str, Any]]:
@@ -151,11 +262,22 @@ def chunk_markdown(doc_id: str, title: str, content: str, max_chars: int = 700) 
 
 
 class HybridIndex:
-    """Persistent SQLite FTS5 + dense vector index supporting BM25, Dense, and Hybrid RRF retrieval."""
+    """Persistent SQLite FTS5 + vector index supporting BM25, feature-hashed, fastembed BGE, and Hybrid RRF."""
 
-    def __init__(self, db_path: str | Path = ":memory:", vector_dim: int = 384) -> None:
+    def __init__(
+        self,
+        db_path: str | Path = ":memory:",
+        *,
+        retriever: RetrieverBackend = "hashed",
+        vector_dim: int = 384,
+        bge_model: str = DEFAULT_BGE_MODEL,
+        embedder: Embedder | None = None,
+    ) -> None:
         self.db_path = str(db_path)
-        self.vector_dim = vector_dim
+        self.embedder: Embedder = embedder or build_embedder(retriever, vector_dim=vector_dim, bge_model=bge_model)
+        self.retriever: RetrieverBackend = self.embedder.backend_name
+        self.model_id: str = self.embedder.model_id
+        self.vector_dim = self.embedder.dim
         if self.db_path != ":memory:":
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
@@ -164,12 +286,17 @@ class HybridIndex:
         self._vec_matrix: np.ndarray | None = None
         self._vec_chunk_ids: list[str] = []
         self._chunk_cache: dict[str, dict[str, Any]] = {}
+        self._ensure_backend_alignment()
         self._reload_vectors()
 
     def _init_schema(self) -> None:
         cur = self.conn.cursor()
         cur.executescript(
             """
+            CREATE TABLE IF NOT EXISTS index_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS documents (
                 doc_id TEXT PRIMARY KEY,
                 title TEXT NOT NULL,
@@ -196,6 +323,33 @@ class HybridIndex:
         )
         self.conn.commit()
 
+    def _get_meta(self, key: str) -> str | None:
+        row = self.conn.execute("SELECT value FROM index_meta WHERE key = ?", (key,)).fetchone()
+        return str(row["value"]) if row else None
+
+    def _set_meta(self, key: str, value: str) -> None:
+        self.conn.execute("INSERT OR REPLACE INTO index_meta (key, value) VALUES (?, ?)", (key, value))
+
+    def _ensure_backend_alignment(self) -> None:
+        """If an existing SQLite DB holds vectors from a different backend/model, re-embed chunks cleanly."""
+        stored_backend = self._get_meta("retriever")
+        stored_model = self._get_meta("model_id")
+        rows = self.conn.execute(
+            "SELECT chunk_id, title, heading, text FROM chunks ORDER BY doc_id, chunk_index"
+        ).fetchall()
+        if rows and (stored_backend != self.retriever or stored_model != self.model_id):
+            texts = [f"{r['title']} {r['heading']} {r['text']}" for r in rows]
+            embs = self.embedder.embed_documents(texts)
+            cur = self.conn.cursor()
+            for r, vec in zip(rows, embs, strict=True):
+                cur.execute(
+                    "UPDATE chunks SET embedding_json = ? WHERE chunk_id = ?",
+                    (json.dumps([round(float(x), 5) for x in vec]), r["chunk_id"]),
+                )
+        self._set_meta("retriever", self.retriever)
+        self._set_meta("model_id", self.model_id)
+        self.conn.commit()
+
     def _reload_vectors(self) -> None:
         rows = self.conn.execute(
             "SELECT chunk_id, doc_id, title, chunk_index, heading, text, embedding_json "
@@ -220,6 +374,8 @@ class HybridIndex:
 
     def clear(self) -> None:
         self.conn.executescript("DELETE FROM documents; DELETE FROM chunks; DELETE FROM chunks_fts;")
+        self._set_meta("retriever", self.retriever)
+        self._set_meta("model_id", self.model_id)
         self.conn.commit()
         self._reload_vectors()
 
@@ -234,8 +390,9 @@ class HybridIndex:
             "INSERT OR REPLACE INTO documents (doc_id, title, source_path, chunk_count) VALUES (?, ?, ?, ?)",
             (clean_id, title.strip() or clean_id, source_path, len(chunks)),
         )
-        for ch in chunks:
-            emb = embed_text_local(f"{ch['title']} {ch['heading']} {ch['text']}", dim=self.vector_dim)
+        texts = [f"{ch['title']} {ch['heading']} {ch['text']}" for ch in chunks]
+        embs = self.embedder.embed_documents(texts) if texts else np.zeros((0, self.vector_dim), dtype=np.float32)
+        for ch, emb in zip(chunks, embs, strict=True):
             cur.execute(
                 """
                 INSERT INTO chunks (chunk_id, doc_id, title, chunk_index, heading, text, embedding_json)
@@ -255,6 +412,8 @@ class HybridIndex:
                 "INSERT INTO chunks_fts (chunk_id, doc_id, heading, text) VALUES (?, ?, ?, ?)",
                 (ch["chunk_id"], ch["doc_id"], ch["heading"], ch["text"]),
             )
+        self._set_meta("retriever", self.retriever)
+        self._set_meta("model_id", self.model_id)
         self.conn.commit()
         self._reload_vectors()
         return len(chunks)
@@ -298,7 +457,6 @@ class HybridIndex:
         tokens = tokenize(query)
         if not tokens:
             return []
-        # Safe OR query across cleaned tokens so FTS5 never throws syntax errors on punctuation
         fts_query = " OR ".join(f'"{t}"' for t in tokens[:16])
         if doc_filter:
             rows = self.conn.execute(
@@ -322,13 +480,12 @@ class HybridIndex:
                 """,
                 (fts_query, limit),
             ).fetchall()
-        # Convert negative bm25 (lower is better) into positive descending score
         return [(str(r["chunk_id"]), float(-r["rank_score"])) for r in rows]
 
-    def _search_dense(self, query: str, limit: int, doc_filter: str | None = None) -> list[tuple[str, float]]:
+    def _search_vector(self, query: str, limit: int, doc_filter: str | None = None) -> list[tuple[str, float]]:
         if self._vec_matrix is None or len(self._vec_chunk_ids) == 0:
             return []
-        q_vec = embed_text_local(query, dim=self.vector_dim)
+        q_vec = self.embedder.embed_query(query)
         if float(np.linalg.norm(q_vec)) <= 1e-8:
             return []
         sims = self._vec_matrix @ q_vec
@@ -355,25 +512,30 @@ class HybridIndex:
         doc_filter: str | None = None,
         rrf_k: int = 60,
     ) -> list[ChunkHit]:
+        if mode in {"hashed", "bge"} and mode != self.retriever:
+            raise ValueError(
+                f"Mode {mode!r} requested on an index configured with retriever={self.retriever!r}."
+            )
+        vector_only = mode in {"hashed", "bge", "dense"}
         pool = max(top_k * 4, 20)
         bm25_hits = self._search_bm25(query, pool, doc_filter) if mode in {"hybrid", "bm25"} else []
-        dense_hits = self._search_dense(query, pool, doc_filter) if mode in {"hybrid", "dense"} else []
+        vec_hits = self._search_vector(query, pool, doc_filter) if (mode == "hybrid" or vector_only) else []
 
         bm25_ranks = {cid: i + 1 for i, (cid, _) in enumerate(bm25_hits)}
-        dense_ranks = {cid: i + 1 for i, (cid, _) in enumerate(dense_hits)}
-        dense_sims = dict(dense_hits)
+        vec_ranks = {cid: i + 1 for i, (cid, _) in enumerate(vec_hits)}
+        vec_sims = dict(vec_hits)
 
         if mode == "bm25":
             ranked = [(cid, sc) for cid, sc in bm25_hits[:top_k]]
-        elif mode == "dense":
-            ranked = [(cid, sc) for cid, sc in dense_hits[:top_k]]
+        elif vector_only:
+            ranked = [(cid, sc) for cid, sc in vec_hits[:top_k]]
         else:
             fused: dict[str, float] = {}
             for cid, r in bm25_ranks.items():
                 fused[cid] = fused.get(cid, 0.0) + 1.0 / (rrf_k + r)
-            for cid, r in dense_ranks.items():
+            for cid, r in vec_ranks.items():
                 fused[cid] = fused.get(cid, 0.0) + 1.0 / (rrf_k + r)
-            ranked = sorted(fused.items(), key=lambda kv: (-kv[1], -(dense_sims.get(kv[0], 0.0))))[:top_k]
+            ranked = sorted(fused.items(), key=lambda kv: (-kv[1], -(vec_sims.get(kv[0], 0.0))))[:top_k]
 
         results: list[ChunkHit] = []
         for cid, sc in ranked:
@@ -388,8 +550,9 @@ class HybridIndex:
                     text=meta["text"],
                     score=float(sc),
                     bm25_rank=bm25_ranks.get(cid),
-                    dense_rank=dense_ranks.get(cid),
-                    cosine_sim=dense_sims.get(cid),
+                    vector_rank=vec_ranks.get(cid),
+                    cosine_sim=vec_sims.get(cid),
+                    retriever=self.retriever,
                 )
             )
         return results
